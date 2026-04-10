@@ -1,0 +1,5 @@
+/.venv
+**.json
+**.png
+**.jpg
+**.jpeg
