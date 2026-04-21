@@ -1,0 +1,5 @@
+Final Validation Metrics (Mean Euclidean Distance):
+--------------------------------------------------
+Top to Door2:    24.91 px
+Bottom to Door2: 31.33 px
+Average MED:     28.12 px

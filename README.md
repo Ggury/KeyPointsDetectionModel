@@ -15,6 +15,10 @@ pip install -r requirements.txt
 ```
 
 ## Обучение
+Выполните 
+```bash
+cd solution
+```
 Запустите
 ```bash
 python main.py
@@ -23,3 +27,9 @@ python main.py
 ```bash 
 python Validating.py
 ```
+
+## Метрики
+Среднее евклидово расстояние
+Для верхней камеры: 24.91 px
+Для нижней камеры: 31.33 px
+Общее: 28.12 px
