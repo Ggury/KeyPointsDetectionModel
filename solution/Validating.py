@@ -8,18 +8,14 @@ from main import PreprocessDataImage, evaluate, transform
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    # 1. Путь к весам и данным
     model_path = "model.pth" # Укажи актуальный путь к весам
-    val_root = "./test-task/val"
-    
-    # 2. Инициализация модели
+    val_root = "../test-task/val"
     model = EncoderDecoder(in_channels=7).to(device)
     if os.path.exists(model_path):
         model.load_state_dict(torch.load(model_path, map_location=device))
-        print(f"✅ Веса загружены из {model_path}")
+        print(f"File loaded: {model_path}")
     else:
-        print(f"❌ Файл весов {model_path} не найден!")
+        print(f"File {model_path} not found!")
         return
 
     # 3. Подготовка раздельных датасетов
@@ -32,10 +28,10 @@ def main():
     loader_bottom = DataLoader(ds_bottom, batch_size=32, shuffle=False, num_workers=4)
 
     # 4. Расчет метрик
-    print("Запуск валидации для Top камеры...")
+    print("Top Validating..")
     med_top = evaluate(model, loader_top, device)
     
-    print("Запуск валидации для Bottom камеры...")
+    print("Bottom validating...")
     med_bottom = evaluate(model, loader_bottom, device)
 
     # 5. Сохранение в тот самый "отдельный файл"
@@ -52,7 +48,7 @@ def main():
     
     print("\n--- ИТОГ ---")
     print(results_text)
-    print("Результаты сохранены в validation_results.txt")
+    print("Saved in validation_results.txt")
 
 if __name__ == '__main__':
     main()

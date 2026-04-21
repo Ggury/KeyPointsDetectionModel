@@ -26,8 +26,8 @@ def gaussian(xL, yL, H, W, sigma=5):
 def make_oneshot_prediction(model, device, transform, epoch, save_path="oneshot_debug"):
     model.eval()
     if not os.path.exists(save_path): os.makedirs(save_path)
-    img_door2_path = "./test-task/val/camera_door2_2025-11-27_15-08-08/door2/frame_000091.jpg"
-    img_src_path = "./test-task/val/camera_door2_2025-11-27_15-08-08/top/frame_000091.jpg"
+    img_door2_path = "../test-task/val/camera_door2_2025-11-27_15-08-08/door2/frame_000091.jpg"
+    img_src_path = "../test-task/val/camera_door2_2025-11-27_15-08-08/top/frame_000091.jpg"
     target_x = 606.212664185355
     target_y = 	443.661451266685
 
@@ -291,8 +291,8 @@ def main():
     print(f"Записываю логи в: {log_dir}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
-    train_root = "./test-task/train"
-    val_root = "./test-task/val"
+    train_root = "../test-task/train"
+    val_root = "../test-task/val"
     
 
     train_ds_top = PreprocessDataImage(train_root, os.listdir(train_root), source_type='top', transform=transform)
