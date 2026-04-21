@@ -2,264 +2,338 @@ import torch
 import numpy as np
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
-from torchvision.models.feature_extraction import create_feature_extractor
 import torchvision
 from torchvision import transforms
-from sklearn.decomposition import PCA
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import os
 import json
-import joblib
+from Model import EncoderDecoder
 from tqdm import tqdm
+from torch.utils.tensorboard import SummaryWriter
+from datetime import datetime
 
 torch.multiprocessing.set_sharing_strategy('file_system')
-cache_files = {
-        'x_train': 'x_train.npy',
-        'y_train': 'y_train.npy',
-        'x_val': 'x_val.npy',
-        'y_val': 'y_val.npy'
-    }
 
-def prepare_data(dataloader, resnet_extractor, PCA_model=None):
-    resnet_extractor.eval()
-    X_list = []
-    Y_list = []
-    coords = []
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    resnet_extractor.to(device)
+def gaussian(xL, yL, H, W, sigma=5):
+    x = np.arange(0, W, 1, float)
+    y = np.arange(0, H, 1, float)
+    x, y = np.meshgrid(x, y) 
+    dist_sq = (x - xL)**2 + (y - yL)**2
+    channel = np.exp(-dist_sq / (2 * sigma**2))
+    return channel.astype(np.float32)
+
+
+def make_oneshot_prediction(model, device, transform, epoch, save_path="oneshot_debug"):
+    model.eval()
+    if not os.path.exists(save_path): os.makedirs(save_path)
+    img_door2_path = "./test-task/val/camera_door2_2025-11-27_15-08-08/door2/frame_000091.jpg"
+    img_src_path = "./test-task/val/camera_door2_2025-11-27_15-08-08/top/frame_000091.jpg"
+    target_x = 606.212664185355
+    target_y = 	443.661451266685
+
+    source_x, source_y = 1967.565961198421, 121.31014295129812
+    
+    resolution = 1024
+    res = resolution // 2
+
+    def get_crop(path, x, y):
+        img = Image.open(path).convert('RGB')
+        w, h = img.size
+        
+        shift_x = np.random.randint(-256, 256)
+        shift_y = np.random.randint(-256, 256)
+
+        cx = x+shift_x
+        cy = y+shift_y
+
+        l = int(cx - res)
+        u = int(cy - res)
+
+        if l < 0: l = 0
+        if u < 0: u = 0
+        if l + resolution > w: l = w - resolution
+        if u + resolution > h: u = h - resolution
+        cropped = img.crop((l, u, l + resolution, u + resolution))
+
+        return cropped, (x - l)/resolution, (y - u)/resolution, l, u
+    img_door2, tx_norm, ty_norm, real_l, real_u = get_crop(img_door2_path, target_x, target_y)
+    img_src, sx_norm, sy_norm, _ , _ = get_crop(img_src_path, source_x, source_y)
+
+    h_size = 448
+    print(f"DEBUG NORM COORDS: {sx_norm}, {sy_norm}")
+    target_heatmap = gaussian(tx_norm * h_size, ty_norm * h_size, h_size, h_size, sigma=3)
+    source_heatmap = gaussian(sx_norm * h_size, sy_norm * h_size, h_size, h_size, sigma=3)
+    target_heatmap = torch.from_numpy(target_heatmap).unsqueeze(0)
+    source_heatmap = torch.from_numpy(source_heatmap).unsqueeze(0)
+    target_heatmap = target_heatmap * 20.0
+    source_heatmap = source_heatmap * 20.0
+
+    img_door2 = transform(img_door2)
+    img_src = transform(img_src)
+        
+    img_src_with_point = torch.cat([img_src, source_heatmap], dim=0) 
+
+    input_tensor = torch.cat([img_door2, img_src_with_point], dim=0)
+    
+    input_tensor = input_tensor.unsqueeze(0)
+
     with torch.no_grad():
-        for img1, img2, c_src, tgt_c in tqdm(dataloader):
-            out1 = resnet_extractor(img1.to(device))
-            out2 = resnet_extractor(img2.to(device))
+        input_tensor = input_tensor.to(device)
 
-            f1 = out1['features'].flatten(1).cpu().numpy() #.reshape(img1.size(0), -1)
-            f2 = out2['features'].flatten(1).cpu().numpy() #.reshape(img2.size(0), -1)
+        print(f"DEBUG INPUT SHAPE: {input_tensor.shape}")
+        print(f"DEBUG HEATMAP SUM: {source_heatmap.sum().item()}")
+    
+        output_heatmap = model(input_tensor)
+        pred_coords_norm = SoftArgMax(output_heatmap, tau=0.1) # (1, 2)
+    
+    print(f"coords vector: {pred_coords_norm}")
+    coords = pred_coords_norm.flatten()
+    pred_x_crop = coords[0].item() * resolution
+    pred_y_crop = coords[1].item() * resolution
 
-            # f1resnet = resnet_extractor(img1.to(device)).flatten(1).cpu().numpy()
-            # f2resnet = resnet_extractor(img2.to(device)).flatten(1).cpu().numpy()
-            if PCA_model == None:
-                f1_pca = f1
-                f2_pca = f2
-            else:
-                f1_pca = PCA_model.transform(f1)
-                f2_pca = PCA_model.transform(f2)
+    full_pred_x = pred_x_crop + real_l
+    full_pred_y = pred_y_crop + real_u
+    full_img = Image.open(img_door2_path).convert('RGB')
+    full_img_bw = full_img.convert('L').convert('RGB')
+    draw = ImageDraw.Draw(full_img_bw)
+    r = 15
+    draw.ellipse((target_x - r, target_y - r, target_x + r, target_y + r), outline="green", width=5)
 
-            # features_img1.append(f1pca)
-            # features_img2.append(f2pca)
-            # c_src_np = c_src.numpy() if torch.is_tensor(c_src) else np.array(c_src)
-            # c_src_np = c_src.numpy() if torch.is_tensor(c_src) else np.array(c_src)
-            # src_c_np = src_c.numpy()
-            
-            # Объединяем: [координаты_входа, признаки1, признаки2]
-            diff = f1 - f2
-            combined_x = np.hstack([c_src, f1_pca, f2_pca, diff])
-            X_list.append(combined_x)
-            Y_list.append(tgt_c.numpy())
-    return np.vstack(X_list), np.vstack(Y_list)
-    #         coords.append(c_np.reshape(img1.size(0), -1))
-    # X = np.hstack([np.vstack(coords), np.vstack(features_img1), np.vstack(features_img2)])
-    # return X
+    draw.line((full_pred_x - r, full_pred_y - r, full_pred_x + r, full_pred_y + r), fill="red", width=3)
+    draw.line((full_pred_x + r, full_pred_y - r, full_pred_x - r, full_pred_y + r), fill="red", width=3)
+
+    full_img_bw.save(f"{save_path}/epoch_{epoch:03d}.png")
+    model.train()
+
+
 
 class PreprocessDataImage(Dataset):
-    def __init__(self, root_dir, session_list, source_type = 'top', transform = None):
+    def __init__(self, root_dir, session_list, source_type='top', transform=None):
         self.root_dir = root_dir
         self.samples = []
         self.transform = transform
         for session in session_list:
             path = os.path.join(root_dir, session, f"coords_{source_type}.json")
             if not os.path.exists(path): continue
-            with open(path,'r') as f:
+            with open(path, 'r') as f:
                 pairs = json.load(f)
             for pair in pairs:
                 f1 = os.path.join(root_dir, session, *pair['file1_path'].split('/')[-2:])
                 f2 = os.path.join(root_dir, session, *pair['file2_path'].split('/')[-2:])
-
+                
                 d2_coords = {p['number']: (p['x'], p['y']) for p in pair['image1_coordinates']}
                 src_coords = {p['number']: (p['x'], p['y']) for p in pair['image2_coordinates']}
                 for num in d2_coords:
                     if num in src_coords:
-                        self.samples.append(
-                            {'img_door2': f1,
+                        self.samples.append({
+                            'img_door2': f1,
                             'img_src': f2,
-                            'x_src': src_coords[num][0],
-                            'y_src':src_coords[num][1],
-                            'target_x':d2_coords[num][0],
-                            'target_y':d2_coords[num][1]
-                            })
+                            'x_src': src_coords[num][0], 'y_src': src_coords[num][1],
+                            'target_x': d2_coords[num][0], 'target_y': d2_coords[num][1]
+                        })
+
     def __len__(self):
         return len(self.samples)
+
     def __getitem__(self, index):
         s = self.samples[index]
         img_door2 = Image.open(s['img_door2']).convert('RGB')
-        img_door2_w , img_door2_h = img_door2.size
         img_src = Image.open(s['img_src']).convert('RGB')
-        img_src_w, img_src_h = img_src.size
-        src_coords = torch.tensor([s['x_src'], s['y_src']], dtype= torch.float32)
-        x_src, y_src = src_coords.tolist()
-        x_src = src_coords[0].item()
-        y_src = src_coords[1].item()
-        target_coords = torch.tensor([s['target_x'], s['target_y']], dtype= torch.float32)
-        x_tgt, y_tgt = target_coords.tolist()
-        x_tgt = target_coords[0].item()
-        y_tgt = target_coords[1].item()
-        
+
         resolution = 1024
-        res = resolution/2
+        res = resolution // 2
 
-        l_src, r_src = max(0, x_src-res), min(img_src_w, x_src+res)
-        u_src, d_src = max(0, y_src-res), min(img_src_h, y_src+res)
-        l_tgt, r_tgt = max(0, x_tgt-res), min(img_door2_w, x_tgt+res)
-        u_tgt, d_tgt = max(0, y_tgt-res), min(img_door2_h, y_tgt+res)
+        def get_crop_data(img, x, y):
+            w, h = img.size
 
-        img_door2 = img_door2.crop((l_tgt, u_tgt, r_tgt, d_tgt))
-        img_src = img_src.crop((l_src, u_src, r_src, d_src))
+            shift_x = np.random.randint(-256, 256)
+            shift_y = np.random.randint(-256, 256)
 
-        src_x_local = (x_src - l_src) / resolution
-        src_y_local = (y_src - u_src) / resolution
-        
-        tgt_x_local = (x_tgt - l_tgt) / resolution
-        tgt_y_local = (y_tgt - u_tgt) / resolution
+            cx = x+shift_x
+            cy = y+shift_y
 
-        src_coords_norm = torch.tensor([src_x_local, src_y_local], dtype=torch.float32)
-        target_coords_norm = torch.tensor([tgt_x_local, tgt_y_local], dtype=torch.float32)
+            l = int(cx - res)
+            u = int(cy - res)
+
+
+            if l < 0: l = 0
+            if u < 0: u = 0
+            if l + resolution > w: l = w - resolution
+            if u + resolution > h: u = h - resolution
+            cropped = img.crop((l, u, l + resolution, u + resolution))
+            return cropped, (x - l) / resolution, (y - u) / resolution
+
+        img_door2, tx_norm, ty_norm = get_crop_data(img_door2, s['target_x'], s['target_y'])
+        img_src, sx_norm, sy_norm = get_crop_data(img_src, s['x_src'], s['y_src'])
+
+        h_size = 448
+        target_heatmap = gaussian(tx_norm * h_size, ty_norm * h_size, h_size, h_size, sigma=3)
+        source_heatmap = gaussian(sx_norm * h_size, sy_norm * h_size, h_size, h_size, sigma=3)
+
+        target_heatmap = torch.from_numpy(target_heatmap).unsqueeze(0)
+        source_heatmap = torch.from_numpy(source_heatmap).unsqueeze(0)
+
+        source_heatmap = source_heatmap * 20.0
+        target_heatmap = target_heatmap * 20.0
+
+        #source_heatmap = torch.zeros_like(source_heatmap)
 
         if self.transform:
             img_door2 = self.transform(img_door2)
             img_src = self.transform(img_src)
 
-        return img_door2, img_src, src_coords_norm, target_coords_norm
+        img_src_with_point = torch.cat([img_src, source_heatmap], dim=0)
 
-def MED_Loss(y_pred, y_true):
-    return torch.mean(torch.sqrt(torch.sum((y_pred-y_true)**2, dim=1) + 1e-8))
+        return img_door2, img_src_with_point, target_heatmap
 
-def train_epoch(model, optimizer, dataloader, device):
-    model.to(device)
+
+def weighted_mse_loss(pred, target, weight=500):
+    weights = torch.ones_like(target) + (target * weight)
+    loss = (pred - target)**2
+    return (loss * weights).mean()
+
+def coordinate_loss(pred_hm, target_hm):
+    loss_hm = torch.nn.functional.mse_loss(pred_hm, target_hm)
+
+    pred_coords = SoftArgMax(pred_hm, tau=0.1)
+    with torch.no_grad():
+        target_coords = SoftArgMax(target_hm, tau=0.1)
+    loss_coord = torch.nn.functional.mse_loss(pred_coords, target_coords)
+    
+    return loss_hm + 10.0 * loss_coord
+
+def SoftArgMax(heatmap, tau = 1.0):
+    B, C, H, W = heatmap.shape
+    flat = heatmap.view(B, C, -1)
+    flat = flat/tau
+    probs = torch.softmax(flat, dim=-1)
+
+    device = heatmap.device
+
+    x_grid = torch.linspace(0,1,W,device=device)
+    y_grid = torch.linspace(0,1,H,device=device)
+    y_grid, x_grid = torch.meshgrid(y_grid,x_grid, indexing='ij')
+
+    x_grid = x_grid.reshape(-1)
+    y_grid = y_grid.reshape(-1)
+
+    x_hm = torch.sum(probs*x_grid, dim=-1)
+    y_hm = torch.sum(probs*y_grid, dim=-1)
+
+    return  torch.stack([x_hm, y_hm], dim=-1)
+    
+
+
+def get_coords_from_heatmap(heatmap):
+    B, C, H, W = heatmap.shape
+    flat = heatmap.view(B, -1)
+    max_idx = torch.argmax(flat, dim=1)
+    preds_y = (max_idx // W).float() / H
+    preds_x = (max_idx % W).float() / W
+    return torch.stack([preds_x, preds_y], dim=1)
+
+
+def train_epoch(model, optimizer, scheduler, criterion, dataloader, device):
     model.train()
     running_loss = 0.0
-    for data, target in tqdm(dataloader, desc= "Train"):
-        data, target = data.to(device), target.to(device)
+    for img1, img2_p, target_h in tqdm(dataloader, desc="Train"):
+        inputs = torch.cat([img1, img2_p], dim=1).to(device)
+        target_h = target_h.to(device)
+        
         optimizer.zero_grad()
-        predict = model(data)
-        loss = MED_Loss(predict,target)
+        outputs = model(inputs)
+        loss = criterion(outputs, target_h)
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
-        running_loss+= loss.item()
-    return running_loss / len(dataloader) 
+        scheduler.step()
+        running_loss += loss.item()
+    return running_loss / len(dataloader)
 
 def evaluate(model, dataloader, device):
     model.eval()
-    total_med_pixels = 0.0
-    resolution = 1024
+    total_med = 0.0
+    res = 1024
     with torch.no_grad():
-        for data, target in dataloader:
-            data,target = data.to(device), target.to(device)
-            predict = model(data)
-            #batch_med = torch.sqrt(torch.sum((predict-target)**2)+ 1e-8)
-            diff = (predict - target) * resolution 
-            pixel_dist = torch.sqrt(torch.sum(diff**2, dim=1) + 1e-8)
+        for img1, img2_p, target_h in dataloader:
+            inputs = torch.cat([img1, img2_p], dim=1).to(device)
+            outputs = model(inputs)
+
+            p_coords = SoftArgMax( outputs, tau=0.1 )
+            t_coords = SoftArgMax(target_h.to(device), tau= 0.1)
             
-            total_med_pixels += pixel_dist.mean().item()
-    return total_med_pixels/len(dataloader)
+            dist = torch.sqrt(torch.sum(((p_coords - t_coords) * res)**2, dim=1) + 1e-8)
+            total_med += dist.mean().item()
+    return total_med / len(dataloader)
 
-class KeyPointsDataset(Dataset):
+def warmup_batchnorm(model, dataloader, device, num_batches=10):
+    model.train()
 
-    def __init__(self, x_data, y_labels):
-        self.x = torch.tensor(x_data, dtype=torch.float32)
-        self.y = torch.tensor(y_labels, dtype=torch.float32)
+    with torch.no_grad():
+        for i, (img1, img2_p, _) in enumerate(dataloader):
+            if i >= num_batches:
+                break
 
-    def __len__(self):
-        return self.x.shape[0]
+            inputs = torch.cat([img1, img2_p], dim=1).to(device)
+            _ = model(inputs)
 
-    def __getitem__(self, idx):
-        return self.x[idx], self.y[idx]
-
-class KeyPointsModel(nn.Module):
-    def __init__(self, dropout = 0.15, input_dim = 1026):
-        super().__init__()
-        self.dropout = dropout
-        self.input_dim = input_dim
-        self.MLP = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(input_dim, 1024),
-            nn.BatchNorm1d(1024),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-
-            nn.Linear(1024,512),
-            nn.ReLU(),
-            # nn.Dropout(self.dropout),
-            
-            nn.Linear(512, 256),
-            nn.ReLU(),
-            # nn.Dropout(self.dropout),
-
-            nn.Linear(256,128),
-            nn.ReLU(),
-            # nn.Dropout(self.dropout),
-
-            nn.Linear(128, 2),
-        )
-    def forward(self, x):
-        return self.MLP(x)
-    
+    model.eval()
 
 transform = transforms.Compose([
-    transforms.Resize((224, 224)),
+    transforms.Resize((448, 448)),
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
 ])
 
-
 def main():
-    resnet = torchvision.models.resnet34(weights='DEFAULT')
-    resnet_extractor = create_feature_extractor(resnet, return_nodes={'layer4': 'features'})
-    pca_model = joblib.load("pca_model_64.pkl")
+    log_dir = f"runs/experiment_{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    writer = SummaryWriter(log_dir)
+    print(f"Записываю логи в: {log_dir}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    batch_size = 32
     
-    num_epochs = 50
-    train_root_dir = "./test-task/train"
-    train_sessions =  [d for d in os.listdir(train_root_dir) if os.path.isdir(os.path.join(train_root_dir, d))]
-    train_ds = PreprocessDataImage(train_root_dir, train_sessions, transform= transform)
+    train_root = "./test-task/train"
+    val_root = "./test-task/val"
     
 
+    train_ds_top = PreprocessDataImage(train_root, os.listdir(train_root), source_type='top', transform=transform)
+    train_ds_bottom = PreprocessDataImage(train_root, os.listdir(train_root), source_type='bottom', transform=transform)
 
-    val_root_dir = "./test-task/val"
-    val_sessions = [d for d in os.listdir(val_root_dir) if os.path.isdir(os.path.join(val_root_dir, d))]
-    val_ds = PreprocessDataImage(val_root_dir, val_sessions, transform= transform)
+    val_ds_top = PreprocessDataImage(val_root, os.listdir(val_root), source_type='top', transform=transform)
+    val_ds_bottom = PreprocessDataImage(val_root, os.listdir(val_root), source_type='bottom', transform=transform)
+
+    train_ds = torch.utils.data.ConcatDataset([train_ds_top, train_ds_bottom])
+    val_ds = torch.utils.data.ConcatDataset([val_ds_top, val_ds_bottom])
     
-    temp_train_loader = DataLoader(dataset=train_ds, batch_size= batch_size, shuffle=True, num_workers=4)
-    temp_val_loader =  DataLoader(dataset=val_ds, batch_size= batch_size, shuffle=True, num_workers=4)
-    
-    exist = all(os.path.exists(f) for f in cache_files.values())
-    if exist:
-        x_train_np = np.load(cache_files['x_train'])
-        y_train_np = np.load(cache_files['y_train'])
-        x_val_np = np.load(cache_files['x_val'])
-        y_val_np = np.load(cache_files['y_val'])
-    else:
-        x_train_np, y_train_np = prepare_data(resnet_extractor=resnet_extractor,dataloader=temp_train_loader)
-        x_val_np, y_val_np = prepare_data(resnet_extractor=resnet_extractor, dataloader= temp_val_loader)
-        np.save('x_train.npy', x_train_np)
-        np.save('y_train.npy', y_train_np)
-        np.save('x_val.npy', x_val_np)
-        np.save('y_val.npy', y_val_np)
+    train_loader = DataLoader(train_ds, batch_size=32, shuffle=True, num_workers=4)
+    val_loader = DataLoader(val_ds, batch_size=32, shuffle=False, num_workers=4)
+    print(f"validate loader lenght: {len(val_loader)} and traind loader lenght: {len(train_loader)}")
+    model = EncoderDecoder(in_channels=7).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    criterion = coordinate_loss
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+                    optimizer, 
+                    max_lr=1e-3,
+                    steps_per_epoch=len(train_loader), 
+                    epochs=50
+                )
+
+    best_med = float('inf')
+    for epoch in range(50):
+        t_loss = train_epoch(model, optimizer, scheduler,criterion, train_loader, device)
+        v_med = evaluate(model, val_loader, device)
+        writer.add_scalar('Loss/train', t_loss, epoch)
+        writer.add_scalar('Val MED', v_med, epoch)
+        writer.flush()
 
 
-
-    train_ds_r = KeyPointsDataset(x_train_np, y_train_np)
-    val_ds_r = KeyPointsDataset(x_val_np, y_val_np)
-
-    train_loader = DataLoader(dataset=train_ds_r, batch_size= batch_size, shuffle=True, num_workers=4)
-    val_loader =  DataLoader(dataset=val_ds_r, batch_size= batch_size, shuffle=True, num_workers=4)
-    model = KeyPointsModel(dropout=0.2, input_dim=x_train_np.shape[1])
-    optimizer = torch.optim.AdamW(model.parameters(), lr = 4e-5)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=2, factor=0.5)
-    for epoch in range(num_epochs):
-        train_loss = train_epoch(model=model, optimizer=optimizer,dataloader= train_loader,device=device )
-        val_metric = evaluate(model=model,dataloader=val_loader, device=device)
-        print(f"Epoch:{epoch}. Validation loss: {val_metric}, train loss : {train_loss}")
-        scheduler.step(val_metric)
-    
-if __name__=='__main__':
+        if v_med < best_med:
+            best_med = v_med
+            torch.save(model.state_dict(), os.path.join(log_dir, 'model.pth'))
+        print(f"Epoch {epoch} | Loss: {t_loss:.6f} | Val MED: {v_med:.2f} px")
+        if epoch%5 == 0:
+            warmup_batchnorm(model, val_loader, device, epoch)
+            make_oneshot_prediction(model, device, transform, epoch)
+    warmup_batchnorm(model, val_loader, device, epoch)
+    make_oneshot_prediction(model, device, transform, epoch)
+if __name__ == '__main__':
     main()
